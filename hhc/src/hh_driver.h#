@@ -1,0 +1,195 @@
+use "std -> fs" from "fs"
+use "std -> strbuf" from "strbuf"
+use "bit -> obsidian" from "obs"
+use "workspace -> parser" from "lib -> *"
+use "workspace -> typecheck" from "lib -> *"
+
+mod hh_sys
+mod hh_ui
+mod hh_opts
+mod hh_state
+mod hh_rt
+mod hh_lower
+mod hh_emit
+
+fn step(o: hh_opts::Opts, label: string, msg: string) is
+    if o.verbose is hh_ui::step(label, msg) end
+end
+
+;; parser + typecheck; zwraca 0 gdy zrodlo jest poprawne, a `out` dostaje modul
+fn frontend(o: hh_opts::Opts, src: string, holder: [ast::Node]) -> int is
+    let rec: edition::EditionRecorder = edition::new_recorder()
+    let st: edition::EditionState = edition::new_state()
+    step(o, "parse", o.input)
+    let r: parser::ParseResult = parser::parse_with_default(src, o.input, o.edition, rec, st)
+    if parser::has_errors(r) is
+        hh_sys::eprint(parser::render_errors(r))
+        return 1
+    end
+    step(o, "typecheck", o.input)
+    let tc: checker::TypeChecker = checker::new_checker(o.input)
+    let diags: [diagnostics::Diag] = checker::check_module(tc, r.module)
+    if diags.len() > 0 is
+        diagnostics::print_diagnostics(diags, src, o.input)
+    end
+    if diagnostics::count_errors(diags) > 0 is return 1 end
+    holder.push(r.module)
+    return 0
+end
+
+fn read_source(o: hh_opts::Opts) -> string is
+    if !fs::exists(o.input) is
+        hh_ui::error(o.input + ": brak takiego pliku")
+        return ""
+    end
+    return fs::read(o.input)
+end
+
+fn cmd_check(o: hh_opts::Opts) -> int is
+    let src: string = read_source(o)
+    if src == "" is return 1 end
+    let holder: [ast::Node] = []
+    if frontend(o, src, holder) != 0 is return 1 end
+    hh_ui::ok(o.input + ": brak bledow")
+    return 0
+end
+
+fn cmd_ast(o: hh_opts::Opts) -> int is
+    let src: string = read_source(o)
+    if src == "" is return 1 end
+    let rec: edition::EditionRecorder = edition::new_recorder()
+    let st: edition::EditionState = edition::new_state()
+    let r: parser::ParseResult = parser::parse_with_default(src, o.input, o.edition, rec, st)
+    if parser::has_errors(r) is
+        hh_sys::eprint(parser::render_errors(r))
+        return 1
+    end
+    let sb: strbuf::StringBuilder = strbuf::new()
+    ast::dump_node(r.module, 0, sb)
+    print(sb.build())
+    return 0
+end
+
+fn cmd_tokens(o: hh_opts::Opts) -> int is
+    let src: string = read_source(o)
+    if src == "" is return 1 end
+    let lx: lexer::Lexed = lexer::lex(src, o.input)
+    for t in lx.toks is
+        write(to_string(t.sl) + ":" + to_string(t.sc) + "\t" + t.kind + "\t" + t.disp)
+    end
+    return 0
+end
+
+fn cmd_targets() -> int is
+    if !target_machine::Target::init_native() is
+        hh_ui::error("inicjalizacja backendu LLVM nie powiodla sie")
+        return 1
+    end
+    write(hh_ui::bold("hhc " + hh_opts::version()) + " - backend LLVM (Obsidian)")
+    write("  domyslny triplet : " + target_machine::Target::default_triple())
+    write("  CPU hosta        : " + target_machine::Target::host_cpu_name())
+    write("  cechy CPU        : " + target_machine::Target::host_cpu_features())
+    return 0
+end
+
+;; build / run
+fn cmd_build(o: hh_opts::Opts, run_after: bool) -> int is
+    if !hh_opts::emit_ok(o.emit) is
+        hh_ui::error("nieznany rodzaj --emit: " + o.emit + " (exe|obj|asm|ir|bc)")
+        return 2
+    end
+    let src: string = read_source(o)
+    if src == "" is return 1 end
+    let holder: [ast::Node] = []
+    if frontend(o, src, holder) != 0 is return 1 end
+    let module_node: ast::Node = holder[0]
+
+    ;; ── LLVM przez Obsidian ──
+    step(o, "lower", "AST -> LLVM IR")
+    let ctx: context::Context = context::Context::create()
+    let m: module::Module = ctx.create_module(hh_sys::stem(o.input))
+    m.set_source_file_name(o.input)
+    let g: hh_state::Gen = hh_state::new_gen(ctx, m, o.input)
+    hh_rt::init(g)
+    if !hh_lower::lower_program(g, module_node) is
+        hh_ui::error("kompilacja przerwana: " + to_string(g.errs) + " blad(ow)")
+        return 1
+    end
+    if !m.is_valid() is
+        hh_ui::error("wewnetrzny blad hhc - weryfikator LLVM odrzucil wygenerowany modul:")
+        hh_sys::eprint(obsidian_verify_module(m.handle) + "\n")
+        hh_ui::note("to jest blad kompilatora, nie programu; zglos plik zrodlowy")
+        return 3
+    end
+    let mach: hh_emit::Machine = hh_emit::make_machine(o.target, o.opt)
+    if !mach.ok is
+        hh_ui::error(mach.err)
+        return 1
+    end
+    step(o, "llvm", "triplet " + mach.triple + ", -O" + to_string(o.opt))
+    let perr: string = hh_emit::prepare(m, mach, o.opt)
+    if perr != "" is
+        hh_ui::error("optymalizacja LLVM nie powiodla sie: " + perr)
+        return 3
+    end
+
+    let out: string = hh_opts::out_path(o)
+    if o.emit != "exe" is
+        let werr: string = hh_emit::write_out(m, mach, o.emit, out)
+        if werr != "" is
+            hh_ui::error(werr)
+            return 1
+        end
+        hh_ui::ok(o.input + " -> " + out)
+        return 0
+    end
+
+    let obj: string = out + ".hhc.o"
+    let werr2: string = hh_emit::write_out(m, mach, "obj", obj)
+    if werr2 != "" is
+        hh_ui::error(werr2)
+        return 1
+    end
+    step(o, "link", obj + " -> " + out)
+    let rc: int = hh_emit::link(o.cc, obj, out, o.verbose)
+    if !o.keep is fs::remove(obj) end
+    if rc != 0 is
+        hh_ui::error("linkowanie nie powiodlo sie (kod " + to_string(rc) + ", driver: " + o.cc + ")")
+        return 1
+    end
+    if !run_after is
+        hh_ui::ok(o.input + " -> " + out)
+        return 0
+    end
+    let mut cmd: string = hh_sys::sh_quote(hh_sys::exec_path(out))
+    for a in o.run_args is cmd = cmd + " " + hh_sys::sh_quote(a) end
+    return hh_sys::run(cmd)
+end
+
+pub fn run(args: [string]) -> int is
+    let o: hh_opts::Opts = hh_opts::parse(args)
+    hh_ui::init(o.no_color)
+    if o.bad != "" is
+        hh_ui::error(o.bad)
+        hh_sys::eprint("\n" + hh_opts::usage())
+        return 2
+    end
+    if o.cmd == "version" is
+        write("hhc " + hh_opts::version() + " (LLVM 21 przez Obsidian)")
+        return 0
+    end
+    if o.help || o.cmd == "help" is
+        print(hh_opts::usage())
+        return 0
+    end
+    if o.cmd == "targets" is return cmd_targets() end
+    if o.input == "" is
+        hh_ui::error("podaj plik zrodlowy .h#")
+        return 2
+    end
+    if o.cmd == "check" is return cmd_check(o) end
+    if o.cmd == "ast" is return cmd_ast(o) end
+    if o.cmd == "tokens" is return cmd_tokens(o) end
+    if o.cmd == "run" is return cmd_build(o, true) end
+    return cmd_build(o, false)
+end
