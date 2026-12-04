@@ -1,0 +1,142 @@
+mod hh_sys
+
+pub fn version() -> string is return "0.1.0" end
+
+pub struct Opts is
+    pub cmd: string          ;; build | run | check | ast | tokens | targets | version | help
+    pub input: string
+    pub output: string
+    pub emit: string         ;; exe | obj | asm | ir | bc
+    pub opt: int             ;; 0..3
+    pub target: string       ;; triplet LLVM ("" = host)
+    pub cc: string           ;; linker/driver C
+    pub edition: int         ;; 0 = domyslna (z pliku / Bit.hk / 2026)
+    pub keep: bool
+    pub verbose: bool
+    pub no_color: bool
+    pub help: bool
+    pub bad: string          ;; komunikat o blednym argumencie ("" = ok)
+    pub run_args: [string]
+end
+
+pub fn new_opts() -> Opts is
+    return Opts { cmd: "", input: "", output: "", emit: "exe", opt: 2, target: "", cc: "cc", edition: 0, keep: false, verbose: false, no_color: false, help: false, bad: "", run_args: [] }
+end
+
+fn is_cmd(a: string) -> bool is
+    return a == "build" || a == "run" || a == "check" || a == "ast" || a == "tokens" || a == "targets" || a == "version" || a == "help"
+end
+
+fn starts(s: string, p: string) -> bool is
+    return s.len() >= p.len() && s[0..p.len()] == p
+end
+
+fn to_int(s: string) -> int is
+    let mut v: int = 0
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c < 48 || c > 57 is return -1 end
+        v = v * 10 + (c - 48)
+        i += 1
+    end
+    if s.len() == 0 is return -1 end
+    return v
+end
+
+;; `args` bez nazwy programu
+pub fn parse(args: [string]) -> Opts is
+    let o: Opts = new_opts()
+    let mut i: int = 0
+    let mut rest: bool = false
+    while i < args.len() is
+        let a: string = args[i]
+        if rest is
+            o.run_args.push(a)
+        elsif a == "--" is
+            rest = true
+        elsif a == "-h" || a == "--help" is
+            o.help = true
+        elsif a == "-V" || a == "--version" is
+            o.cmd = "version"
+        elsif a == "-o" || a == "--output" is
+            i += 1
+            if i < args.len() is o.output = args[i] else o.bad = a + " wymaga wartosci" end
+        elsif a == "--emit" is
+            i += 1
+            if i < args.len() is o.emit = args[i] else o.bad = "--emit wymaga wartosci (exe|obj|asm|ir|bc)" end
+        elsif a == "--target" is
+            i += 1
+            if i < args.len() is o.target = args[i] else o.bad = "--target wymaga trypletu LLVM" end
+        elsif a == "--cc" is
+            i += 1
+            if i < args.len() is o.cc = args[i] else o.bad = "--cc wymaga polecenia" end
+        elsif a == "--edition" is
+            i += 1
+            if i < args.len() is
+                o.edition = to_int(args[i])
+                if o.edition < 0 is o.bad = "--edition: oczekiwano roku (np. 2026, 2027)" end
+            else
+                o.bad = "--edition wymaga roku"
+            end
+        elsif a == "-O0" is o.opt = 0
+        elsif a == "-O1" is o.opt = 1
+        elsif a == "-O2" is o.opt = 2
+        elsif a == "-O3" || a == "--release" is o.opt = 3
+        elsif a == "--keep" || a == "-k" is o.keep = true
+        elsif a == "--verbose" || a == "-v" is o.verbose = true
+        elsif a == "--no-color" is o.no_color = true
+        elsif starts(a, "-") && a != "-" is
+            o.bad = "nieznana opcja: " + a
+        elsif o.cmd == "" && o.input == "" && is_cmd(a) is
+            o.cmd = a
+        elsif o.input == "" is
+            o.input = a
+        else
+            o.run_args.push(a)
+        end
+        i += 1
+    end
+    if o.cmd == "" && o.input != "" is o.cmd = "build" end
+    if o.cmd == "" is o.help = true end
+    return o
+end
+
+pub fn emit_ok(e: string) -> bool is
+    return e == "exe" || e == "obj" || e == "asm" || e == "ir" || e == "bc"
+end
+
+;; domyslna nazwa pliku wynikowego
+pub fn out_path(o: Opts) -> string is
+    if o.output != "" is return o.output end
+    let st: string = hh_sys::stem(o.input)
+    if o.emit == "obj" is return st + ".o" end
+    if o.emit == "asm" is return st + ".s" end
+    if o.emit == "ir" is return st + ".ll" end
+    if o.emit == "bc" is return st + ".bc" end
+    return st
+end
+
+pub fn usage() -> string is
+    let mut s: string = "hhc " + version() + " - HackerOS H# Compiler (eksperymentalny, LLVM 21 przez Obsidian)\n\n"
+    s = s + "UZYCIE:\n"
+    s = s + "  hhc [build] <plik.h#> [opcje]     kompiluj do natywnej binarki\n"
+    s = s + "  hhc run <plik.h#> [opcje] [-- argumenty]\n"
+    s = s + "  hhc check <plik.h#>               parser + typecheck (bez generowania kodu)\n"
+    s = s + "  hhc ast <plik.h#>                 zrzut AST z parsera H#\n"
+    s = s + "  hhc tokens <plik.h#>              zrzut tokenow z lexera H#\n"
+    s = s + "  hhc targets                       informacje o backendzie LLVM hosta\n"
+    s = s + "  hhc version\n\n"
+    s = s + "OPCJE:\n"
+    s = s + "  -o, --output <plik>   plik wynikowy (domyslnie: nazwa zrodla)\n"
+    s = s + "  --emit <rodzaj>       exe (domyslnie) | obj | asm | ir | bc\n"
+    s = s + "  -O0 -O1 -O2 -O3       poziom optymalizacji LLVM (domyslnie -O2; --release = -O3)\n"
+    s = s + "  --target <triplet>    triplet LLVM (tylko architektura hosta, patrz README)\n"
+    s = s + "  --cc <polecenie>      driver linkera (domyslnie cc)\n"
+    s = s + "  --edition <rok>       domyslna edycja H# dla plikow bez `using` (2026 | 2027)\n"
+    s = s + "  -k, --keep            zostaw plik posredni .o\n"
+    s = s + "  -v, --verbose         pokaz etapy kompilacji\n"
+    s = s + "  --no-color            bez kolorow\n"
+    s = s + "  -h, --help\n"
+    return s
+end
