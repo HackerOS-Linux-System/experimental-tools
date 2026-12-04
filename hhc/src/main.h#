@@ -1,1 +1,27 @@
+use "bit -> colors"
+use "bit -> obsidian" from "obs"
+use "workspace -> parser" from "lib -> *"
+use "workspace -> typecheck" from "lib -> *"
 
+mod hh_sys
+mod hh_ui
+mod hh_opts
+mod hh_state
+mod hh_rt
+mod hh_lower
+mod hh_emit
+mod hh_driver
+
+fn rest_args(args: [string]) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 1
+    while i < args.len() is
+        out.push(args[i])
+        i += 1
+    end
+    return out
+end
+
+fn main() is
+    exit(hh_driver::run(rest_args(env_args())))
+end
