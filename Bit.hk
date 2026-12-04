@@ -1,1 +1,9 @@
+[package]
+-> name        => experimental-tools
+-> version     => 0.1.0
+-> description => Eksperymentalne narzedzia HackerOS: hhc (H#) i hack3rc (HackerScript)
+-> license     => MPL-2.0
+-> lang        => h#
 
+[workspace]
+-> members => [hhc, hack3rc]
