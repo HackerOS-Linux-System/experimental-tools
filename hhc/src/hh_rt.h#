@@ -1,0 +1,163 @@
+use "bit -> obsidian" from "obs"
+
+mod hh_state
+
+fn decl(g: hh_state::Gen, name: string, ret: types::Type, params: [types::Type], variadic: bool) -> function::FunctionValue is
+    return g.m.add_function(name, ret.fn_type(params, variadic))
+end
+
+;; funkcja pomocnicza o linkowaniu wewnetrznym z wlasnym builderem
+fn begin(g: hh_state::Gen, name: string, ret: types::Type, params: [types::Type]) -> function::FunctionValue is
+    let f: function::FunctionValue = g.m.add_function(name, ret.fn_type(params, false))
+    f.set_linkage(LINKAGE_INTERNAL)
+    return f
+end
+
+fn cl(b: builder::Builder, f: function::FunctionValue, args: [values::Value], name: string) -> values::Value is
+    return b.build_call(f.function_type(), f, args, name)
+end
+
+pub fn init(g: hh_state::Gen) is
+    let i64t: types::Type = g.t_i64
+    let i32t: types::Type = g.t_i32
+    let ptr: types::Type = g.t_ptr
+    ;; ── libc ──
+    g.rt_strlen = decl(g, "strlen", i64t, [ptr], false)
+    g.rt_malloc = decl(g, "malloc", ptr, [i64t], false)
+    g.rt_memcpy = decl(g, "memcpy", ptr, [ptr, ptr, i64t], false)
+    g.rt_strcmp = decl(g, "strcmp", i32t, [ptr, ptr], false)
+    g.rt_snprintf = decl(g, "snprintf", i32t, [ptr, i64t, ptr], true)
+    g.rt_printf = decl(g, "printf", i32t, [ptr], true)
+    g.rt_write = decl(g, "write", i64t, [i32t, ptr, i64t], false)
+    g.rt_fflush = decl(g, "fflush", i32t, [ptr], false)
+    g.rt_exit = decl(g, "exit", g.t_void, [i32t], false)
+    def_concat(g)
+    def_i2s(g)
+    def_f2s(g)
+    def_b2s(g)
+    def_streq(g)
+end
+
+;; ptr __hhrt_concat(ptr a, ptr b)
+fn def_concat(g: hh_state::Gen) is
+    let f: function::FunctionValue = begin(g, "__hhrt_concat", g.t_ptr, [g.t_ptr, g.t_ptr])
+    let bb: basic_block::BasicBlock = f.append_basic_block(g.ctx, "entry")
+    let b: builder::Builder = g.ctx.create_builder()
+    b.position_at_end(bb)
+    let a: values::Value = f.get_param(0)
+    let c: values::Value = f.get_param(1)
+    let la: values::Value = cl(b, g.rt_strlen, [a], "la")
+    let lc: values::Value = cl(b, g.rt_strlen, [c], "lc")
+    let tot: values::Value = b.build_add(la, lc, "tot")
+    let one: values::Value = g.ctx.const_int(g.t_i64, 1, false)
+    let sz: values::Value = b.build_add(tot, one, "sz")
+    let buf: values::Value = cl(b, g.rt_malloc, [sz], "buf")
+    cl(b, g.rt_memcpy, [buf, a, la], "")
+    let dst: values::Value = b.build_gep(g.t_i8, buf, [la], "dst", false)
+    cl(b, g.rt_memcpy, [dst, c, lc], "")
+    let fin: values::Value = b.build_gep(g.t_i8, buf, [tot], "fin", false)
+    b.build_store(g.ctx.const_int(g.t_i8, 0, false), fin)
+    b.build_ret(buf)
+    b.dispose()
+    g.rt_concat = f
+end
+
+;; ptr __hhrt_i64_to_str(i64 v)   (snprintf "%lld" do bufora z malloc)
+fn def_i2s(g: hh_state::Gen) is
+    let f: function::FunctionValue = begin(g, "__hhrt_i64_to_str", g.t_ptr, [g.t_i64])
+    let bb: basic_block::BasicBlock = f.append_basic_block(g.ctx, "entry")
+    let b: builder::Builder = g.ctx.create_builder()
+    b.position_at_end(bb)
+    let n: values::Value = g.ctx.const_int(g.t_i64, 32, false)
+    let buf: values::Value = cl(b, g.rt_malloc, [n], "buf")
+    let fmt: values::Value = b.build_global_string_ptr("%lld", "fmt")
+    cl(b, g.rt_snprintf, [buf, n, fmt, f.get_param(0)], "")
+    b.build_ret(buf)
+    b.dispose()
+    g.rt_i2s = f
+end
+
+;; ptr __hhrt_f64_to_str(f64 v)   (snprintf "%.15g")
+fn def_f2s(g: hh_state::Gen) is
+    let f: function::FunctionValue = begin(g, "__hhrt_f64_to_str", g.t_ptr, [g.t_f64])
+    let bb: basic_block::BasicBlock = f.append_basic_block(g.ctx, "entry")
+    let b: builder::Builder = g.ctx.create_builder()
+    b.position_at_end(bb)
+    let n: values::Value = g.ctx.const_int(g.t_i64, 48, false)
+    let buf: values::Value = cl(b, g.rt_malloc, [n], "buf")
+    let fmt: values::Value = b.build_global_string_ptr("%.15g", "fmt")
+    cl(b, g.rt_snprintf, [buf, n, fmt, f.get_param(0)], "")
+    b.build_ret(buf)
+    b.dispose()
+    g.rt_f2s = f
+end
+
+;; ptr __hhrt_bool_to_str(i1 v)
+fn def_b2s(g: hh_state::Gen) is
+    let f: function::FunctionValue = begin(g, "__hhrt_bool_to_str", g.t_ptr, [g.t_i1])
+    let bb: basic_block::BasicBlock = f.append_basic_block(g.ctx, "entry")
+    let b: builder::Builder = g.ctx.create_builder()
+    b.position_at_end(bb)
+    let t: values::Value = b.build_global_string_ptr("true", "t")
+    let fl: values::Value = b.build_global_string_ptr("false", "f")
+    b.build_ret(b.build_select(f.get_param(0), t, fl, "s"))
+    b.dispose()
+    g.rt_b2s = f
+end
+
+;; i1 __hhrt_streq(ptr a, ptr b)
+fn def_streq(g: hh_state::Gen) is
+    let f: function::FunctionValue = begin(g, "__hhrt_streq", g.t_i1, [g.t_ptr, g.t_ptr])
+    let bb: basic_block::BasicBlock = f.append_basic_block(g.ctx, "entry")
+    let b: builder::Builder = g.ctx.create_builder()
+    b.position_at_end(bb)
+    let r: values::Value = cl(b, g.rt_strcmp, [f.get_param(0), f.get_param(1)], "cmp")
+    let zero: values::Value = g.ctx.const_int(g.t_i32, 0, false)
+    b.build_ret(b.build_icmp(INT_EQ, r, zero, "eq"))
+    b.dispose()
+    g.rt_streq = f
+end
+
+;; ── uzycie w generowanym kodzie ──────────────────────────────────────────────
+pub fn concat(g: hh_state::Gen, a: values::Value, b2: values::Value) -> values::Value is
+    return hh_state::call(g, g.rt_concat, [a, b2], "cat")
+end
+
+pub fn streq(g: hh_state::Gen, a: values::Value, b2: values::Value) -> values::Value is
+    return hh_state::call(g, g.rt_streq, [a, b2], "seq")
+end
+
+;; write/println/writeln (stdout) i ewrite (stderr); `nl` dopisuje nowa linie
+pub fn print_str(g: hh_state::Gen, s: values::Value, nl: bool, to_err: bool) is
+    if !to_err is
+        let mut f: string = "%s"
+        if nl is f = "%s\n" end
+        hh_state::call(g, g.rt_printf, [hh_state::c_str(g, f), s], "")
+        return
+    end
+    ;; stderr: najpierw oproznij stdout, zeby kolejnosc na terminalu byla czytelna
+    hh_state::call(g, g.rt_fflush, [g.t_ptr.const_null_ptr()], "")
+    let two: values::Value = g.ctx.const_int(g.t_i32, 2, false)
+    let n: values::Value = hh_state::call(g, g.rt_strlen, [s], "len")
+    hh_state::call(g, g.rt_write, [two, s, n], "")
+    if nl is
+        let one: values::Value = g.ctx.const_int(g.t_i64, 1, false)
+        hh_state::call(g, g.rt_write, [two, hh_state::c_str(g, "\n"), one], "")
+    end
+end
+
+;; wlasciwe `main` programu: wola uzytkownikowe `main` (typ zwrotu: "void" albo "int" = kod wyjscia)
+pub fn emit_main(g: hh_state::Gen, user_main: function::FunctionValue, ret: string) is
+    let f: function::FunctionValue = g.m.add_function("main", g.t_i32.fn_type([g.t_i32, g.t_ptr], false))
+    let bb: basic_block::BasicBlock = f.append_basic_block(g.ctx, "entry")
+    let b: builder::Builder = g.ctx.create_builder()
+    b.position_at_end(bb)
+    if ret == "int" is
+        let r: values::Value = b.build_call(user_main.function_type(), user_main, [], "rc")
+        b.build_ret(b.build_trunc(r, g.t_i32, "rc32"))
+    else
+        b.build_call(user_main.function_type(), user_main, [], "")
+        b.build_ret(g.ctx.const_int(g.t_i32, 0, false))
+    end
+    b.dispose()
+end
