@@ -1,0 +1,72 @@
+use "bit -> obsidian" from "obs"
+
+mod hh_sys
+
+pub struct Machine is
+    pub ok: bool
+    pub tm: target_machine::TargetMachine
+    pub triple: string
+    pub err: string
+end
+
+fn level_of(opt: int) -> i32 is
+    if opt <= 0 is return OPT_NONE end
+    if opt == 1 is return OPT_LESS end
+    if opt == 2 is return OPT_DEFAULT end
+    return OPT_AGGRESSIVE
+end
+
+fn fail_machine(msg: string) -> Machine is
+    return Machine { ok: false, tm: target_machine::TargetMachine { handle: 0 }, triple: "", err: msg }
+end
+
+;; `triple_opt` == "" -> host. Obsidian 0.1 inicjalizuje tylko backend hosta (Target::init_native),
+;; wiec --target dziala w obrebie architektury hosta (np. inny OS/ABI, ta sama rodzina CPU).
+pub fn make_machine(triple_opt: string, opt: int) -> Machine is
+    if !target_machine::Target::init_native() is
+        return fail_machine("nie udalo sie zainicjalizowac backendu LLVM hosta")
+    end
+    let mut triple: string = target_machine::Target::default_triple()
+    let mut cpu: string = target_machine::Target::host_cpu_name()
+    let mut feats: string = target_machine::Target::host_cpu_features()
+    if triple_opt != "" is
+        triple = target_machine::Target::normalize_triple(triple_opt)
+        cpu = "generic"
+        feats = ""
+    end
+    let target: target_machine::Target? = target_machine::Target::from_triple(triple)
+    if target == nil is
+        return fail_machine("brak backendu LLVM dla trypletu '" + triple + "': " + obsidian_last_error())
+    end
+    let tm: target_machine::TargetMachine = target.create_target_machine(triple, cpu, feats, level_of(opt), RELOC_PIC, CODE_MODEL_DEFAULT)
+    return Machine { ok: true, tm: tm, triple: triple, err: "" }
+end
+
+;; ustawia triplet + data layout i (dla opt > 0) uruchamia pipeline `default<On>`; "" = sukces
+pub fn prepare(m: module::Module, mach: Machine, opt: int) -> string is
+    m.set_target_triple(mach.triple)
+    mach.tm.set_module_data_layout(m)
+    if opt > 0 is
+        return pass_manager::optimize(m, mach.tm, opt)
+    end
+    return ""
+end
+
+;; kind: obj | asm | ir | bc ; zwraca "" przy sukcesie
+pub fn write_out(m: module::Module, mach: Machine, kind: string, path: string) -> string is
+    if kind == "obj" is return mach.tm.emit_to_file(m, path, FILE_TYPE_OBJECT) end
+    if kind == "asm" is return mach.tm.emit_to_file(m, path, FILE_TYPE_ASSEMBLY) end
+    if kind == "ir" is return m.print_to_file(path) end
+    if kind == "bc" is
+        if m.write_bitcode_to_file(path) is return "" end
+        return "nie udalo sie zapisac bitcode do " + path
+    end
+    return "nieznany rodzaj wyjscia: " + kind
+end
+
+;; linkuje obiekt do binarki zwyklym driverem C; 0 = sukces
+pub fn link(cc: string, obj: string, out: string, verbose: bool) -> int is
+    let cmd: string = cc + " " + hh_sys::sh_quote(obj) + " -o " + hh_sys::sh_quote(out) + " -lm"
+    if verbose is write("$ " + cmd) end
+    return hh_sys::run(cmd)
+end
