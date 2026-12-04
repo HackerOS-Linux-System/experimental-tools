@@ -1,0 +1,381 @@
+use "bit -> obsidian" from "obs"
+use "workspace -> parser" from "lib -> *"
+
+mod hh_ui
+
+pub struct Val is
+    pub v: values::Value
+    pub t: string
+end
+
+;; jedno miejsce na wynik gałęzi `if`/`match` zuzywane jako wyrazenie (alloca tworzona leniwie)
+pub struct Slot is
+    pub ptr: values::Value
+    pub t: string
+end
+
+pub struct Gen is
+    pub ctx: context::Context
+    pub m: module::Module
+    pub b: builder::Builder           ;; builder ciala funkcji
+    pub ab: builder::Builder          ;; builder alloca (stoi na koncu bloku `entry`)
+    pub file: string
+    pub errs: int
+    pub t_i64: types::Type
+    pub t_i32: types::Type
+    pub t_i8: types::Type
+    pub t_i1: types::Type
+    pub t_f64: types::Type
+    pub t_ptr: types::Type
+    pub t_void: types::Type
+    ;; tablica funkcji uzytkownika (klucz: "nazwa" albo "Typ.metoda")
+    pub fn_names: [string]
+    pub fn_vals: [function::FunctionValue]
+    pub fn_rets: [string]
+    pub fn_ptys: [string]             ;; typy parametrow rozdzielone przecinkami
+    ;; struktury
+    pub st_names: [string]
+    pub st_types: [types::Type]
+    pub st_fnames: [string]           ;; nazwy pol rozdzielone przecinkami
+    pub st_ftys: [string]             ;; typy pol rozdzielone przecinkami
+    ;; stale `const`
+    pub cn_names: [string]
+    pub cn_nodes: [ast::Node]
+    pub cn_tys: [string]
+    ;; symbole lokalne (slot alloca)
+    pub sy_names: [string]
+    pub sy_slots: [values::Value]
+    pub sy_tys: [string]
+    pub sc_marks: [int]
+    ;; petle (break/continue)
+    pub lp_brk: [basic_block::BasicBlock]
+    pub lp_cont: [basic_block::BasicBlock]
+    pub cur_fn: function::FunctionValue
+    pub cur_ret: string
+    pub cur_self: string
+    pub done: bool                    ;; biezacy blok ma juz terminator
+    ;; funkcje runtime (libc + pomocnicy w IR)
+    pub rt_strlen: function::FunctionValue
+    pub rt_malloc: function::FunctionValue
+    pub rt_memcpy: function::FunctionValue
+    pub rt_strcmp: function::FunctionValue
+    pub rt_snprintf: function::FunctionValue
+    pub rt_printf: function::FunctionValue
+    pub rt_write: function::FunctionValue
+    pub rt_fflush: function::FunctionValue
+    pub rt_exit: function::FunctionValue
+    pub rt_concat: function::FunctionValue
+    pub rt_i2s: function::FunctionValue
+    pub rt_f2s: function::FunctionValue
+    pub rt_b2s: function::FunctionValue
+    pub rt_streq: function::FunctionValue
+end
+
+pub fn zero_val() -> values::Value is
+    return values::Value { handle: 0 }
+end
+
+pub fn zero_fn() -> function::FunctionValue is
+    return function::FunctionValue { handle: 0 }
+end
+
+pub fn new_gen(ctx: context::Context, m: module::Module, file: string) -> Gen is
+    let zf: function::FunctionValue = zero_fn()
+    return Gen {
+        ctx: ctx, m: m, b: ctx.create_builder(), ab: ctx.create_builder(), file: file, errs: 0,
+        t_i64: ctx.i64_type(), t_i32: ctx.i32_type(), t_i8: ctx.i8_type(), t_i1: ctx.bool_type(),
+        t_f64: ctx.f64_type(), t_ptr: ctx.pointer_type(0), t_void: ctx.void_type(),
+        fn_names: [], fn_vals: [], fn_rets: [], fn_ptys: [],
+        st_names: [], st_types: [], st_fnames: [], st_ftys: [],
+        cn_names: [], cn_nodes: [], cn_tys: [],
+        sy_names: [], sy_slots: [], sy_tys: [], sc_marks: [],
+        lp_brk: [], lp_cont: [], cur_fn: zf, cur_ret: "void", cur_self: "", done: false,
+        rt_strlen: zf, rt_malloc: zf, rt_memcpy: zf, rt_strcmp: zf, rt_snprintf: zf, rt_printf: zf,
+        rt_write: zf, rt_fflush: zf, rt_exit: zf, rt_concat: zf, rt_i2s: zf, rt_f2s: zf, rt_b2s: zf, rt_streq: zf
+    }
+end
+
+pub fn mk(v: values::Value, t: string) -> Val is
+    return Val { v: v, t: t }
+end
+
+pub fn void_val() -> Val is
+    return Val { v: zero_val(), t: "void" }
+end
+
+pub fn new_slot() -> Slot is
+    return Slot { ptr: zero_val(), t: "" }
+end
+
+;; ── diagnostyka ──────────────────────────────────────────────────────────────
+pub fn err_at(g: Gen, n: ast::Node, msg: string) is
+    g.errs = g.errs + 1
+    let mut loc: string = g.file
+    if n.sp is
+        loc = g.file + ":" + to_string(n.sl) + ":" + to_string(n.sc)
+    end
+    hh_ui::error(loc + ": " + msg)
+end
+
+;; wartosc zastepcza po bledzie, zeby generowanie mogło isc dalej i zebrac kolejne bledy
+pub fn fallback(g: Gen) -> Val is
+    return Val { v: g.ctx.const_int(g.t_i64, 0, true), t: "int" }
+end
+
+;; ── tablice / napisy ─────────────────────────────────────────────────────────
+;; ostatnie wystapienie (dzieki temu zacienianie zmiennych dziala), -1 gdy brak
+pub fn idx_of(xs: [string], x: string) -> int is
+    let mut i: int = xs.len() - 1
+    while i >= 0 is
+        if xs[i] == x is return i end
+        i -= 1
+    end
+    return -1
+end
+
+pub fn split_commas(s: string) -> [string] is
+    let mut out: [string] = []
+    if s.len() == 0 is return out end
+    let mut cur: string = ""
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c == 44 is
+            out.push(cur)
+            cur = ""
+        else
+            cur = cur + str_from_byte(c)
+        end
+        i += 1
+    end
+    out.push(cur)
+    return out
+end
+
+pub fn join_commas(xs: [string]) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < xs.len() is
+        if i > 0 is out = out + "," end
+        out = out + xs[i]
+        i += 1
+    end
+    return out
+end
+
+pub fn take_str(xs: [string], n: int) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < n && i < xs.len() is
+        out.push(xs[i])
+        i += 1
+    end
+    return out
+end
+
+pub fn take_int(xs: [int], n: int) -> [int] is
+    let mut out: [int] = []
+    let mut i: int = 0
+    while i < n && i < xs.len() is
+        out.push(xs[i])
+        i += 1
+    end
+    return out
+end
+
+pub fn take_val(xs: [values::Value], n: int) -> [values::Value] is
+    let mut out: [values::Value] = []
+    let mut i: int = 0
+    while i < n && i < xs.len() is
+        out.push(xs[i])
+        i += 1
+    end
+    return out
+end
+
+pub fn take_bb(xs: [basic_block::BasicBlock], n: int) -> [basic_block::BasicBlock] is
+    let mut out: [basic_block::BasicBlock] = []
+    let mut i: int = 0
+    while i < n && i < xs.len() is
+        out.push(xs[i])
+        i += 1
+    end
+    return out
+end
+
+;; ── liczby z literalow ───────────────────────────────────────────────────────
+pub fn parse_int(s: string) -> int is
+    let mut i: int = 0
+    let mut neg: bool = false
+    if s.len() > 0 && byte_at(s, 0) == 45 is
+        neg = true
+        i = 1
+    end
+    let mut v: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c >= 48 && c <= 57 is v = v * 10 + (c - 48) end
+        i += 1
+    end
+    if neg is return 0 - v end
+    return v
+end
+
+fn is_digit(c: int) -> bool is
+    return c >= 48 && c <= 57
+end
+
+pub fn parse_f64(s: string) -> f64 is
+    let mut i: int = 0
+    let mut whole: f64 = 0.0
+    while i < s.len() && is_digit(byte_at(s, i)) is
+        whole = whole * 10.0 + ((byte_at(s, i) - 48) as f64)
+        i += 1
+    end
+    if i < s.len() && byte_at(s, i) == 46 is
+        i += 1
+        let mut frac: f64 = 0.0
+        let mut div: f64 = 1.0
+        while i < s.len() && is_digit(byte_at(s, i)) is
+            frac = frac * 10.0 + ((byte_at(s, i) - 48) as f64)
+            div = div * 10.0
+            i += 1
+        end
+        whole = whole + frac / div
+    end
+    if i < s.len() && (byte_at(s, i) == 101 || byte_at(s, i) == 69) is
+        i += 1
+        let mut eneg: bool = false
+        if i < s.len() && (byte_at(s, i) == 45 || byte_at(s, i) == 43) is
+            if byte_at(s, i) == 45 is eneg = true end
+            i += 1
+        end
+        let mut ex: int = 0
+        while i < s.len() && is_digit(byte_at(s, i)) is
+            ex = ex * 10 + (byte_at(s, i) - 48)
+            i += 1
+        end
+        let mut k: int = 0
+        while k < ex is
+            if eneg is whole = whole / 10.0 else whole = whole * 10.0 end
+            k += 1
+        end
+    end
+    return whole
+end
+
+;; ── typy ─────────────────────────────────────────────────────────────────────
+pub fn norm_name(g: Gen, name: string) -> string is
+    if name == "int" || name == "uint" || name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "isize" || name == "usize" is
+        return "int"
+    end
+    if name == "f64" || name == "f32" || name == "float" is return "f64" end
+    if name == "bool" is return "bool" end
+    if name == "string" || name == "str" || name == "err" is return "string" end
+    if name == "Self" is return g.cur_self end
+    return name
+end
+
+;; wezel typu z parsera -> typ hhc; "?..." gdy nieobslugiwany
+pub fn type_of_node(g: Gen, n: ast::Node) -> string is
+    if n.tag == "None" || n.tag == "Void" is return "void" end
+    if n.tag == "Named" is return norm_name(g, n.text) end
+    return "?" + n.tag
+end
+
+pub fn is_struct(g: Gen, t: string) -> bool is
+    return idx_of(g.st_names, t) >= 0
+end
+
+pub fn type_ok(g: Gen, t: string) -> bool is
+    if t == "int" || t == "f64" || t == "bool" || t == "string" || t == "void" is return true end
+    return is_struct(g, t)
+end
+
+pub fn llty(g: Gen, t: string) -> types::Type is
+    if t == "int" is return g.t_i64 end
+    if t == "f64" is return g.t_f64 end
+    if t == "bool" is return g.t_i1 end
+    if t == "void" is return g.t_void end
+    return g.t_ptr
+end
+
+;; zero danego typu (nil dla napisu = wskaznik zerowy)
+pub fn zero_of(g: Gen, t: string) -> values::Value is
+    return llty(g, t).const_zero()
+end
+
+;; ── symbole i zasiegi ────────────────────────────────────────────────────────
+pub fn push_scope(g: Gen) is
+    g.sc_marks.push(g.sy_names.len())
+end
+
+pub fn pop_scope(g: Gen) is
+    if g.sc_marks.len() == 0 is return end
+    let mark: int = g.sc_marks[g.sc_marks.len() - 1]
+    g.sy_names = take_str(g.sy_names, mark)
+    g.sy_slots = take_val(g.sy_slots, mark)
+    g.sy_tys = take_str(g.sy_tys, mark)
+    g.sc_marks = take_int(g.sc_marks, g.sc_marks.len() - 1)
+end
+
+pub fn declare_sym(g: Gen, name: string, slot: values::Value, t: string) is
+    g.sy_names.push(name)
+    g.sy_slots.push(slot)
+    g.sy_tys.push(t)
+end
+
+pub fn reset_fn_state(g: Gen) is
+    g.sy_names = []
+    g.sy_slots = []
+    g.sy_tys = []
+    g.sc_marks = []
+    g.lp_brk = []
+    g.lp_cont = []
+    g.done = false
+end
+
+pub fn push_loop(g: Gen, brk: basic_block::BasicBlock, cont: basic_block::BasicBlock) is
+    g.lp_brk.push(brk)
+    g.lp_cont.push(cont)
+end
+
+pub fn pop_loop(g: Gen) is
+    g.lp_brk = take_bb(g.lp_brk, g.lp_brk.len() - 1)
+    g.lp_cont = take_bb(g.lp_cont, g.lp_cont.len() - 1)
+end
+
+;; ── bloki i wywolania ────────────────────────────────────────────────────────
+pub fn entry_alloca(g: Gen, ty: types::Type, name: string) -> values::Value is
+    return g.ab.build_alloca(ty, name)
+end
+
+pub fn new_bb(g: Gen, name: string) -> basic_block::BasicBlock is
+    return g.cur_fn.append_basic_block(g.ctx, name)
+end
+
+pub fn start_bb(g: Gen, bb: basic_block::BasicBlock) is
+    g.b.position_at_end(bb)
+    g.done = false
+end
+
+pub fn br_to(g: Gen, bb: basic_block::BasicBlock) is
+    if !g.done is
+        g.b.build_br(bb)
+        g.done = true
+    end
+end
+
+pub fn cond_br(g: Gen, c: values::Value, a: basic_block::BasicBlock, b2: basic_block::BasicBlock) is
+    g.b.build_cond_br(c, a, b2)
+    g.done = true
+end
+
+;; wywolanie funkcji LLVM; `name` MUSI byc "" dla funkcji void
+pub fn call(g: Gen, f: function::FunctionValue, args: [values::Value], name: string) -> values::Value is
+    return g.b.build_call(f.function_type(), f, args, name)
+end
+
+pub fn c_str(g: Gen, s: string) -> values::Value is
+    return g.b.build_global_string_ptr(s, "str")
+end
