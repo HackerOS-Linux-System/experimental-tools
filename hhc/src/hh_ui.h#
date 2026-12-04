@@ -1,0 +1,61 @@
+use "bit -> colors"
+use "std -> env" from "env"
+
+mod hh_sys
+
+pub fn init(force_off: bool) is
+    if force_off is
+        colors::disable()
+        env::set("HSHARP_COLOR", "0")
+        return
+    end
+    let mut on: bool = false
+    if env::get("CLICOLOR_FORCE") != "" || env::get("FORCE_COLOR") != "" is
+        on = true
+    elsif env::get("NO_COLOR") != "" || env::get("TERM") == "dumb" is
+        on = false
+    else
+        on = hh_sys::tty()
+    end
+    if on is
+        colors::force()
+        env::set("HSHARP_COLOR", "1")
+    else
+        colors::disable()
+        env::set("HSHARP_COLOR", "0")
+    end
+end
+
+pub fn bold(s: string) -> string is return colors::bold(s) end
+pub fn dim(s: string) -> string is return colors::dim(s) end
+pub fn green(s: string) -> string is return colors::bright_green(s) end
+pub fn red(s: string) -> string is return colors::bright_red(s) end
+pub fn yellow(s: string) -> string is return colors::bright_yellow(s) end
+pub fn cyan(s: string) -> string is return colors::bright_cyan(s) end
+pub fn magenta(s: string) -> string is return colors::bright_magenta(s) end
+
+pub fn error(msg: string) is
+    hh_sys::eprint(colors::bold(colors::bright_red("error")) + colors::bold(":") + " " + msg + "\n")
+end
+
+pub fn warn(msg: string) is
+    hh_sys::eprint(colors::bold(colors::bright_yellow("warning")) + colors::bold(":") + " " + msg + "\n")
+end
+
+pub fn note(msg: string) is
+    hh_sys::eprint(colors::bold(colors::bright_cyan("note")) + colors::bold(":") + " " + msg + "\n")
+end
+
+pub fn ok(msg: string) is
+    write(colors::bold(colors::bright_green("✓")) + " " + msg)
+end
+
+pub fn step(label: string, msg: string) is
+    write(colors::bold(colors::bright_cyan(pad9(label))) + " " + msg)
+end
+
+fn pad9(s: string) -> string is
+    let mut out: string = s
+    while out.len() < 9 is out = " " + out end
+    return out
+end
