@@ -1,1 +1,34 @@
+[package]
+-> name        => hhc
+-> version     => 0.1.0
+-> description => HackerOS H# Compiler - niezalezny, eksperymentalny kompilator H# na LLVM 21 (Obsidian), w 100% H#. Frontend (parser, typecheck) z workspace H#.
+-> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
+-> license     => MPL-2.0
+-> lang        => h#
 
+[edition]
+-> edition => 2026
+
+[layout]
+-> src => src
+
+[dependencies]
+-> colors   => newest
+-> obsidian => newest
+
+[build]
+-> link => static
+
+[default-build]
+-> profile => release
+
+[commands]
+-> selftest
+--> run => HHC="${HHC:-build/hhc}" bash tests/run.sh
+--> description => Kompiluje i uruchamia programy z tests/cases, porownuje z plikami .expected (HHC=sciezka do hhc)
+-> examples
+--> run => bash tests/run.sh --examples
+--> description => Kompiluje programy z examples/ (bez porownywania wynikow)
+-> clean
+--> run => rm -rf build cache .bit
+--> description => Usun artefakty budowania hhc
