@@ -1,0 +1,85 @@
+use "std -> fs" from "fs"
+
+extern static [c] is
+    fn system(cmd: string) -> int
+    fn isatty(fd: int) -> int
+    fn fdopen(fd: int, mode: string) -> int
+    fn fputs(s: string, f: int) -> int
+    fn fflush(f: int) -> int
+end
+
+;; stderr (H# nie ma wbudowanego stderr; napis idzie prosto przez libc)
+pub fn eprint(s: string) is
+    fflush(0)
+    let f: int = fdopen(2, "w")
+    fputs(s, f)
+    fflush(f)
+end
+
+pub fn tty() -> bool is
+    return isatty(1) != 0 || isatty(2) != 0
+end
+
+;; 'tekst' bezpieczny dla `sh -c`
+pub fn sh_quote(s: string) -> string is
+    let mut out: string = "'"
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c == 39 is
+            out = out + "'\\''"
+        else
+            out = out + str_from_byte(c)
+        end
+        i += 1
+    end
+    return out + "'"
+end
+
+;; kod wyjscia polecenia (system() zwraca status w formacie wait())
+pub fn run(cmd: string) -> int is
+    return (system(cmd) / 256) % 256
+end
+
+pub fn last_slash(p: string) -> int is
+    let mut i: int = p.len() - 1
+    while i >= 0 is
+        if byte_at(p, i) == 47 is return i end
+        i -= 1
+    end
+    return -1
+end
+
+;; "a/b/c.h#" -> "c.h#"
+pub fn base_name(p: string) -> string is
+    let k: int = last_slash(p)
+    if k < 0 is return p end
+    return p[k + 1..p.len()]
+end
+
+;; "a/b/c.h#" -> "a/b"  ("" gdy brak katalogu)
+pub fn dir_name(p: string) -> string is
+    let k: int = last_slash(p)
+    if k < 0 is return "" end
+    return p[0..k]
+end
+
+;; "c.h#" -> "c"
+pub fn stem(p: string) -> string is
+    let b: string = base_name(p)
+    if b.len() > 3 && b[b.len() - 3..b.len()] == ".h#" is
+        return b[0..b.len() - 3]
+    end
+    let mut i: int = b.len() - 1
+    while i > 0 is
+        if byte_at(b, i) == 46 is return b[0..i] end
+        i -= 1
+    end
+    return b
+end
+
+;; polecenie uruchamiajace plik wykonywalny z biezacego katalogu ("app" -> "./app")
+pub fn exec_path(p: string) -> string is
+    if last_slash(p) >= 0 is return p end
+    return "./" + p
+end
