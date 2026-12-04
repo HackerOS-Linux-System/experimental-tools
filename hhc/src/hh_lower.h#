@@ -1,0 +1,949 @@
+use "bit -> obsidian" from "obs"
+use "workspace -> parser" from "lib -> *"
+
+mod hh_state
+mod hh_rt
+mod hh_ui
+
+;; ══ pomocniki wartosci ═══════════════════════════════════════════════════════
+
+;; wartosc -> napis (i8* zakonczony zerem)
+fn tostr(g: hh_state::Gen, v: hh_state::Val, n: ast::Node) -> values::Value is
+    if v.t == "string" is return v.v end
+    if v.t == "int" is return hh_state::call(g, g.rt_i2s, [v.v], "i2s") end
+    if v.t == "f64" is return hh_state::call(g, g.rt_f2s, [v.v], "f2s") end
+    if v.t == "bool" is return hh_state::call(g, g.rt_b2s, [v.v], "b2s") end
+    hh_state::err_at(g, n, "hhc: nie mozna zamienic typu '" + v.t + "' na napis")
+    return hh_state::c_str(g, "")
+end
+
+;; dopasowanie wartosci do oczekiwanego typu (int -> f64 jest jedyna niejawna konwersja)
+fn coerce(g: hh_state::Gen, v: hh_state::Val, want: string, n: ast::Node) -> values::Value is
+    if v.t == want is return v.v end
+    if v.t == "int" && want == "f64" is return g.b.build_si_to_fp(v.v, g.t_f64, "i2f") end
+    if v.t == "void" is
+        hh_state::err_at(g, n, "wyrazenie nie ma wartosci, a oczekiwano typu '" + want + "'")
+    else
+        hh_state::err_at(g, n, "niezgodne typy: oczekiwano '" + want + "', jest '" + v.t + "'")
+    end
+    return hh_state::zero_of(g, want)
+end
+
+fn as_bool(g: hh_state::Gen, v: hh_state::Val, n: ast::Node) -> values::Value is
+    return coerce(g, v, "bool", n)
+end
+
+fn unsupported(g: hh_state::Gen, n: ast::Node, what: string) -> hh_state::Val is
+    hh_state::err_at(g, n, "hhc (v0.1): nieobslugiwane " + what)
+    return hh_state::fallback(g)
+end
+
+fn load_sym(g: hh_state::Gen, i: int) -> hh_state::Val is
+    let t: string = g.sy_tys[i]
+    let v: values::Value = g.b.build_load(hh_state::llty(g, t), g.sy_slots[i], g.sy_names[i])
+    return hh_state::mk(v, t)
+end
+
+;; ══ wyrazenia ════════════════════════════════════════════════════════════════
+
+pub fn gen_expr(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let t: string = e.tag
+    if t == "Int" is
+        return hh_state::mk(g.ctx.const_int(g.t_i64, hh_state::parse_int(e.text), true), "int")
+    end
+    if t == "Float" is
+        return hh_state::mk(g.ctx.const_f64(g.t_f64, hh_state::parse_f64(e.text)), "f64")
+    end
+    if t == "Bool" is
+        return hh_state::mk(g.ctx.const_bool(e.text == "true"), "bool")
+    end
+    if t == "Str" is
+        return hh_state::mk(hh_state::c_str(g, e.text), "string")
+    end
+    if t == "Interp" is return gen_interp(g, e) end
+    if t == "Ident" is return gen_ident(g, e) end
+    if t == "Self" is
+        let si: int = hh_state::idx_of(g.sy_names, "self")
+        if si < 0 is return unsupported(g, e, "`self` poza metoda") end
+        return load_sym(g, si)
+    end
+    if t == "BinOp" is return gen_binop(g, e) end
+    if t == "UnOp" is return gen_unop(g, e) end
+    if t == "Assign" is return gen_assign(g, e) end
+    if t == "CompoundAssign" is return gen_compound(g, e) end
+    if t == "Call" is return gen_call(g, e) end
+    if t == "MethodCall" is return gen_method(g, e) end
+    if t == "FieldAccess" is
+        let lv: hh_state::Val = lvalue(g, e)
+        if lv.t == "void" is return hh_state::fallback(g) end
+        return hh_state::mk(g.b.build_load(hh_state::llty(g, lv.t), lv.v, "fld"), lv.t)
+    end
+    if t == "StructLit" is return gen_struct_lit(g, e) end
+    if t == "Cast" is return gen_cast(g, e) end
+    if t == "If" is return gen_if(g, e, true) end
+    if t == "While" is return gen_while(g, e) end
+    if t == "For" is return gen_for(g, e) end
+    if t == "Match" is return gen_match(g, e, true) end
+    if t == "Do" is return gen_block_value(g, e.kids[0]) end
+    if t == "Nil" is return unsupported(g, e, "`nil` / typy opcjonalne") end
+    if t == "Closure" is return unsupported(g, e, "domkniecia") end
+    if t == "ArrayLit" || t == "IndexAccess" is return unsupported(g, e, "tablice") end
+    if t == "TupleLit" is return unsupported(g, e, "krotki") end
+    if t == "Try" is return unsupported(g, e, "operator `?`") end
+    if t == "Await" is return unsupported(g, e, "`await` / async") end
+    if t == "Path" is return unsupported(g, e, "sciezka `" + e.text + "` (enumy / moduly)") end
+    return unsupported(g, e, "wyrazenie `" + t + "`")
+end
+
+fn gen_interp(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let mut acc: values::Value = hh_state::c_str(g, "")
+    for part in e.kids is
+        let mut piece: values::Value = hh_state::c_str(g, "")
+        if part.tag == "Text" is
+            piece = hh_state::c_str(g, part.text)
+        else
+            piece = tostr(g, gen_expr(g, part), part)
+        end
+        acc = hh_rt::concat(g, acc, piece)
+    end
+    return hh_state::mk(acc, "string")
+end
+
+fn gen_ident(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let si: int = hh_state::idx_of(g.sy_names, e.text)
+    if si >= 0 is return load_sym(g, si) end
+    let ci: int = hh_state::idx_of(g.cn_names, e.text)
+    if ci >= 0 is
+        ;; stala: wyrazenie jest obliczane w miejscu uzycia
+        let v: hh_state::Val = gen_expr(g, g.cn_nodes[ci])
+        return hh_state::mk(coerce(g, v, g.cn_tys[ci], e), g.cn_tys[ci])
+    end
+    hh_state::err_at(g, e, "nieznana nazwa `" + e.text + "`")
+    return hh_state::fallback(g)
+end
+
+;; ── l-wartosci: wskaznik + typ przechowywanej wartosci (t == "void" przy bledzie) ──
+fn lvalue(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    if e.tag == "Ident" || e.tag == "Self" is
+        let mut name: string = e.text
+        if e.tag == "Self" is name = "self" end
+        let si: int = hh_state::idx_of(g.sy_names, name)
+        if si < 0 is
+            hh_state::err_at(g, e, "nieznana zmienna `" + name + "`")
+            return hh_state::void_val()
+        end
+        return hh_state::mk(g.sy_slots[si], g.sy_tys[si])
+    end
+    if e.tag == "FieldAccess" is
+        let obj: hh_state::Val = gen_expr(g, e.kids[0])
+        let sidx: int = hh_state::idx_of(g.st_names, obj.t)
+        if sidx < 0 is
+            hh_state::err_at(g, e, "dostep do pola `" + e.text + "` na typie '" + obj.t + "', ktory nie jest struktura")
+            return hh_state::void_val()
+        end
+        let fnames: [string] = hh_state::split_commas(g.st_fnames[sidx])
+        let ftys: [string] = hh_state::split_commas(g.st_ftys[sidx])
+        let fi: int = hh_state::idx_of(fnames, e.text)
+        if fi < 0 is
+            hh_state::err_at(g, e, "struktura `" + obj.t + "` nie ma pola `" + e.text + "`")
+            return hh_state::void_val()
+        end
+        let p: values::Value = g.b.build_struct_gep(g.ctx, g.st_types[sidx], obj.v, fi, e.text)
+        return hh_state::mk(p, ftys[fi])
+    end
+    hh_state::err_at(g, e, "hhc: lewa strona przypisania musi byc zmienna lub polem")
+    return hh_state::void_val()
+end
+
+fn gen_assign(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let lv: hh_state::Val = lvalue(g, e.kids[0])
+    let rv: hh_state::Val = gen_expr(g, e.kids[1])
+    if lv.t == "void" is return hh_state::void_val() end
+    g.b.build_store(coerce(g, rv, lv.t, e), lv.v)
+    return hh_state::void_val()
+end
+
+fn gen_compound(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let lv: hh_state::Val = lvalue(g, e.kids[0])
+    if lv.t == "void" is return hh_state::void_val() end
+    let cur: hh_state::Val = hh_state::mk(g.b.build_load(hh_state::llty(g, lv.t), lv.v, "cur"), lv.t)
+    let rv: hh_state::Val = gen_expr(g, e.kids[1])
+    let res: hh_state::Val = binop_vals(g, e.text, cur, rv, e)
+    g.b.build_store(coerce(g, res, lv.t, e), lv.v)
+    return hh_state::void_val()
+end
+
+;; ── operatory ────────────────────────────────────────────────────────────────
+fn gen_binop(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let op: string = e.text
+    if op == "And" || op == "Or" is return gen_logic(g, e) end
+    let l: hh_state::Val = gen_expr(g, e.kids[0])
+    let r: hh_state::Val = gen_expr(g, e.kids[1])
+    return binop_vals(g, op, l, r, e)
+end
+
+;; && i || z zachowaniem krotkiego spiecia (wynik przez alloca w bloku entry)
+fn gen_logic(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let l: values::Value = as_bool(g, gen_expr(g, e.kids[0]), e.kids[0])
+    let slot: values::Value = hh_state::entry_alloca(g, g.t_i1, "logic")
+    g.b.build_store(l, slot)
+    let rhs_bb: basic_block::BasicBlock = hh_state::new_bb(g, "logic.rhs")
+    let end_bb: basic_block::BasicBlock = hh_state::new_bb(g, "logic.end")
+    if e.text == "And" is
+        hh_state::cond_br(g, l, rhs_bb, end_bb)
+    else
+        hh_state::cond_br(g, l, end_bb, rhs_bb)
+    end
+    hh_state::start_bb(g, rhs_bb)
+    let r: values::Value = as_bool(g, gen_expr(g, e.kids[1]), e.kids[1])
+    g.b.build_store(r, slot)
+    hh_state::br_to(g, end_bb)
+    hh_state::start_bb(g, end_bb)
+    return hh_state::mk(g.b.build_load(g.t_i1, slot, "logic.v"), "bool")
+end
+
+fn binop_vals(g: hh_state::Gen, op: string, l: hh_state::Val, r: hh_state::Val, n: ast::Node) -> hh_state::Val is
+    ;; napisy: konkatenacja i rownosc
+    if op == "Add" && (l.t == "string" || r.t == "string") is
+        return hh_state::mk(hh_rt::concat(g, tostr(g, l, n), tostr(g, r, n)), "string")
+    end
+    if l.t == "string" && r.t == "string" is
+        if op == "Eq" is return hh_state::mk(hh_rt::streq(g, l.v, r.v), "bool") end
+        if op == "NotEq" is return hh_state::mk(g.b.build_not(hh_rt::streq(g, l.v, r.v), "sne"), "bool") end
+        return unsupported(g, n, "operator `" + op + "` na napisach")
+    end
+    ;; liczby zmiennoprzecinkowe (int jest awansowany do f64)
+    if l.t == "f64" || r.t == "f64" is
+        let a: values::Value = coerce(g, l, "f64", n)
+        let c: values::Value = coerce(g, r, "f64", n)
+        if op == "Add" is return hh_state::mk(g.b.build_fadd(a, c, "fadd"), "f64") end
+        if op == "Sub" is return hh_state::mk(g.b.build_fsub(a, c, "fsub"), "f64") end
+        if op == "Mul" is return hh_state::mk(g.b.build_fmul(a, c, "fmul"), "f64") end
+        if op == "Div" is return hh_state::mk(g.b.build_fdiv(a, c, "fdiv"), "f64") end
+        if op == "Mod" is return hh_state::mk(g.b.build_frem(a, c, "frem"), "f64") end
+        if op == "Eq" is return hh_state::mk(g.b.build_fcmp(REAL_OEQ, a, c, "feq"), "bool") end
+        if op == "NotEq" is return hh_state::mk(g.b.build_fcmp(REAL_UNE, a, c, "fne"), "bool") end
+        if op == "Lt" is return hh_state::mk(g.b.build_fcmp(REAL_OLT, a, c, "flt"), "bool") end
+        if op == "Gt" is return hh_state::mk(g.b.build_fcmp(REAL_OGT, a, c, "fgt"), "bool") end
+        if op == "LtEq" is return hh_state::mk(g.b.build_fcmp(REAL_OLE, a, c, "fle"), "bool") end
+        if op == "GtEq" is return hh_state::mk(g.b.build_fcmp(REAL_OGE, a, c, "fge"), "bool") end
+        return unsupported(g, n, "operator `" + op + "` na liczbach f64")
+    end
+    ;; int / bool
+    if (l.t == "int" && r.t == "int") || (l.t == "bool" && r.t == "bool") is
+        let a: values::Value = l.v
+        let c: values::Value = r.v
+        let rt: string = l.t
+        if op == "Eq" is return hh_state::mk(g.b.build_icmp(INT_EQ, a, c, "eq"), "bool") end
+        if op == "NotEq" is return hh_state::mk(g.b.build_icmp(INT_NE, a, c, "ne"), "bool") end
+        if rt == "int" is
+            if op == "Add" is return hh_state::mk(g.b.build_add(a, c, "add"), "int") end
+            if op == "Sub" is return hh_state::mk(g.b.build_sub(a, c, "sub"), "int") end
+            if op == "Mul" is return hh_state::mk(g.b.build_mul(a, c, "mul"), "int") end
+            if op == "Div" is return hh_state::mk(g.b.build_sdiv(a, c, "div"), "int") end
+            if op == "Mod" is return hh_state::mk(g.b.build_srem(a, c, "rem"), "int") end
+            if op == "Lt" is return hh_state::mk(g.b.build_icmp(INT_SLT, a, c, "lt"), "bool") end
+            if op == "Gt" is return hh_state::mk(g.b.build_icmp(INT_SGT, a, c, "gt"), "bool") end
+            if op == "LtEq" is return hh_state::mk(g.b.build_icmp(INT_SLE, a, c, "le"), "bool") end
+            if op == "GtEq" is return hh_state::mk(g.b.build_icmp(INT_SGE, a, c, "ge"), "bool") end
+            if op == "Shl" is return hh_state::mk(g.b.build_shl(a, c, "shl"), "int") end
+            if op == "Shr" is return hh_state::mk(g.b.build_ashr(a, c, "shr"), "int") end
+        end
+        if op == "BitAnd" is return hh_state::mk(g.b.build_and(a, c, "and"), rt) end
+        if op == "BitOr" is return hh_state::mk(g.b.build_or(a, c, "or"), rt) end
+        if op == "BitXor" is return hh_state::mk(g.b.build_xor(a, c, "xor"), rt) end
+        return unsupported(g, n, "operator `" + op + "` na typie '" + rt + "'")
+    end
+    hh_state::err_at(g, n, "niezgodne typy operandow operatora `" + op + "`: '" + l.t + "' i '" + r.t + "'")
+    return hh_state::fallback(g)
+end
+
+fn gen_unop(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let v: hh_state::Val = gen_expr(g, e.kids[0])
+    if e.text == "Neg" is
+        if v.t == "int" is return hh_state::mk(g.b.build_neg(v.v, "neg"), "int") end
+        if v.t == "f64" is return hh_state::mk(g.b.build_fneg(v.v, "fneg"), "f64") end
+        hh_state::err_at(g, e, "operator `-` wymaga liczby, jest '" + v.t + "'")
+        return hh_state::fallback(g)
+    end
+    if e.text == "Not" is
+        return hh_state::mk(g.b.build_not(as_bool(g, v, e), "not"), "bool")
+    end
+    if e.text == "BitNot" is
+        if v.t == "int" is return hh_state::mk(g.b.build_not(v.v, "bnot"), "int") end
+        hh_state::err_at(g, e, "operator `~` wymaga int, jest '" + v.t + "'")
+        return hh_state::fallback(g)
+    end
+    return unsupported(g, e, "operator jednoargumentowy `" + e.text + "` (referencje / wskazniki)")
+end
+
+;; ── rzutowania ───────────────────────────────────────────────────────────────
+fn gen_cast(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let v: hh_state::Val = gen_expr(g, e.kids[0])
+    let tn: ast::Node = e.kids[1]
+    let target: string = hh_state::type_of_node(g, tn)
+    if target == v.t && tn.text != "u8" && tn.text != "u16" && tn.text != "u32" && tn.text != "i8" && tn.text != "i16" && tn.text != "i32" is
+        return v
+    end
+    if target == "f64" && v.t == "int" is
+        return hh_state::mk(g.b.build_si_to_fp(v.v, g.t_f64, "i2f"), "f64")
+    end
+    if target == "int" && v.t == "f64" is
+        return hh_state::mk(g.b.build_fp_to_si(v.v, g.t_i64, "f2i"), "int")
+    end
+    if target == "int" && v.t == "bool" is
+        return hh_state::mk(g.b.build_zext(v.v, g.t_i64, "b2i"), "int")
+    end
+    if target == "bool" && v.t == "int" is
+        return hh_state::mk(g.b.build_icmp(INT_NE, v.v, g.ctx.const_int(g.t_i64, 0, true), "i2b"), "bool")
+    end
+    if target == "int" && v.t == "int" is
+        ;; zawezenie do szerokosci typu docelowego (reszta int to i64)
+        let nm: string = tn.text
+        if nm == "u8" || nm == "u16" || nm == "u32" || nm == "i8" || nm == "i16" || nm == "i32" is
+            let mut nt: types::Type = g.t_i8
+            if nm == "u16" || nm == "i16" is nt = g.ctx.i16_type() end
+            if nm == "u32" || nm == "i32" is nt = g.t_i32 end
+            let small: values::Value = g.b.build_trunc(v.v, nt, "narrow")
+            if nm == "u8" || nm == "u16" || nm == "u32" is
+                return hh_state::mk(g.b.build_zext(small, g.t_i64, "widen"), "int")
+            end
+            return hh_state::mk(g.b.build_sext(small, g.t_i64, "widen"), "int")
+        end
+        return v
+    end
+    if target == "string" is
+        return hh_state::mk(tostr(g, v, e), "string")
+    end
+    hh_state::err_at(g, e, "nieobslugiwane rzutowanie z '" + v.t + "' na '" + target + "'")
+    return hh_state::fallback(g)
+end
+
+;; ══ wywolania ════════════════════════════════════════════════════════════════
+
+fn is_print_name(n: string) -> bool is
+    return n == "write" || n == "print" || n == "println" || n == "writeln" || n == "ewrite"
+end
+
+;; wywolanie funkcji uzytkownika (tabela `fn_names`); `pre` to juz obliczone argumenty (np. `self`)
+fn call_user(g: hh_state::Gen, idx: int, pre: [hh_state::Val], args: [ast::Node], e: ast::Node) -> hh_state::Val is
+    let ptys: [string] = hh_state::split_commas(g.fn_ptys[idx])
+    let total: int = pre.len() + args.len()
+    if total != ptys.len() is
+        hh_state::err_at(g, e, "funkcja `" + g.fn_names[idx] + "` oczekuje " + to_string(ptys.len()) + " argument(ow), podano " + to_string(total))
+        return hh_state::fallback(g)
+    end
+    let mut vals: [values::Value] = []
+    let mut i: int = 0
+    while i < pre.len() is
+        vals.push(coerce(g, pre[i], ptys[i], e))
+        i += 1
+    end
+    let mut j: int = 0
+    while j < args.len() is
+        let a: hh_state::Val = gen_expr(g, args[j])
+        vals.push(coerce(g, a, ptys[pre.len() + j], args[j]))
+        j += 1
+    end
+    let ret: string = g.fn_rets[idx]
+    if ret == "void" is
+        hh_state::call(g, g.fn_vals[idx], vals, "")
+        return hh_state::void_val()
+    end
+    return hh_state::mk(hh_state::call(g, g.fn_vals[idx], vals, "call"), ret)
+end
+
+fn gen_call(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let callee: ast::Node = e.kids[0]
+    let args: [ast::Node] = e.kids[1].kids
+    let none: [hh_state::Val] = []
+    ;; Typ::metoda(...) - funkcja statyczna / metoda wolana z sciezki
+    if callee.tag == "Path" is
+        let key: string = path_key(callee.text)
+        let pi: int = hh_state::idx_of(g.fn_names, key)
+        if pi >= 0 is return call_user(g, pi, none, args, e) end
+        return unsupported(g, e, "wywolanie `" + callee.text + "` (moduly / enumy)")
+    end
+    if callee.tag != "Ident" is return unsupported(g, e, "wywolanie wyrazenia (wskazniki na funkcje / domkniecia)") end
+    let name: string = callee.text
+    let ui: int = hh_state::idx_of(g.fn_names, name)
+    if ui >= 0 is return call_user(g, ui, none, args, e) end
+    if is_print_name(name) is
+        if args.len() > 1 is return unsupported(g, e, "`" + name + "` z wieloma argumentami") end
+        let mut s: values::Value = hh_state::c_str(g, "")
+        if args.len() == 1 is s = tostr(g, gen_expr(g, args[0]), args[0]) end
+        hh_rt::print_str(g, s, name != "print", name == "ewrite")
+        return hh_state::void_val()
+    end
+    if name == "to_string" && args.len() == 1 is
+        let v: hh_state::Val = gen_expr(g, args[0])
+        return hh_state::mk(tostr(g, v, e), "string")
+    end
+    if name == "exit" && args.len() == 1 is
+        let c: values::Value = coerce(g, gen_expr(g, args[0]), "int", args[0])
+        hh_state::call(g, g.rt_exit, [g.b.build_trunc(c, g.t_i32, "code")], "")
+        return hh_state::void_val()
+    end
+    if name == "byte_at" && args.len() == 2 is
+        let s: hh_state::Val = gen_expr(g, args[0])
+        let i: values::Value = coerce(g, gen_expr(g, args[1]), "int", args[1])
+        if s.t != "string" is
+            hh_state::err_at(g, e, "byte_at wymaga napisu, jest '" + s.t + "'")
+            return hh_state::fallback(g)
+        end
+        let p: values::Value = g.b.build_gep(g.t_i8, s.v, [i], "bp", false)
+        let byte: values::Value = g.b.build_load(g.t_i8, p, "byte")
+        return hh_state::mk(g.b.build_zext(byte, g.t_i64, "bytei"), "int")
+    end
+    hh_state::err_at(g, e, "nieznana lub nieobslugiwana funkcja `" + name + "` (hhc v0.1 nie ma biblioteki standardowej)")
+    return hh_state::fallback(g)
+end
+
+;; "Point::new" -> "Point.new"
+fn path_key(p: string) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < p.len() is
+        let c: int = byte_at(p, i)
+        if c == 58 && i + 1 < p.len() && byte_at(p, i + 1) == 58 is
+            out = out + "."
+            i += 2
+        else
+            out = out + str_from_byte(c)
+            i += 1
+        end
+    end
+    return out
+end
+
+fn gen_method(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let recv: hh_state::Val = gen_expr(g, e.kids[0])
+    let args: [ast::Node] = e.kids[1].kids
+    let name: string = e.text
+    if recv.t == "string" && name == "len" is
+        return hh_state::mk(hh_state::call(g, g.rt_strlen, [recv.v], "slen"), "int")
+    end
+    if name == "to_string" && args.len() == 0 && recv.t != "void" && !hh_state::is_struct(g, recv.t) is
+        return hh_state::mk(tostr(g, recv, e), "string")
+    end
+    if hh_state::is_struct(g, recv.t) is
+        let idx: int = hh_state::idx_of(g.fn_names, recv.t + "." + name)
+        if idx < 0 is
+            hh_state::err_at(g, e, "struktura `" + recv.t + "` nie ma metody `" + name + "`")
+            return hh_state::fallback(g)
+        end
+        let pre: [hh_state::Val] = [recv]
+        return call_user(g, idx, pre, args, e)
+    end
+    hh_state::err_at(g, e, "nieobslugiwana metoda `" + name + "` na typie '" + recv.t + "'")
+    return hh_state::fallback(g)
+end
+
+fn gen_struct_lit(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let sidx: int = hh_state::idx_of(g.st_names, e.text)
+    if sidx < 0 is
+        hh_state::err_at(g, e, "nieznana struktura `" + e.text + "`")
+        return hh_state::fallback(g)
+    end
+    let fnames: [string] = hh_state::split_commas(g.st_fnames[sidx])
+    let ftys: [string] = hh_state::split_commas(g.st_ftys[sidx])
+    let size: values::Value = g.st_types[sidx].size_of()
+    let mem: values::Value = hh_state::call(g, g.rt_malloc, [size], "obj")
+    ;; zerowanie pol nie wymienionych w literale
+    let mut z: int = 0
+    while z < fnames.len() is
+        let zp: values::Value = g.b.build_struct_gep(g.ctx, g.st_types[sidx], mem, z, "zf")
+        g.b.build_store(hh_state::zero_of(g, ftys[z]), zp)
+        z += 1
+    end
+    for f in e.kids is
+        let fi: int = hh_state::idx_of(fnames, f.text)
+        if fi < 0 is
+            hh_state::err_at(g, f, "struktura `" + e.text + "` nie ma pola `" + f.text + "`")
+        else
+            let v: hh_state::Val = gen_expr(g, f.kids[0])
+            let p: values::Value = g.b.build_struct_gep(g.ctx, g.st_types[sidx], mem, fi, f.text)
+            g.b.build_store(coerce(g, v, ftys[fi], f), p)
+        end
+    end
+    return hh_state::mk(mem, e.text)
+end
+
+;; ══ sterowanie ═══════════════════════════════════════════════════════════════
+
+fn branch_store(g: hh_state::Gen, sl: hh_state::Slot, v: hh_state::Val, want: bool, n: ast::Node) is
+    if !want || g.done || v.t == "void" is return end
+    if sl.t == "" is
+        sl.ptr = hh_state::entry_alloca(g, hh_state::llty(g, v.t), "val")
+        sl.t = v.t
+    end
+    g.b.build_store(coerce(g, v, sl.t, n), sl.ptr)
+end
+
+fn slot_result(g: hh_state::Gen, sl: hh_state::Slot) -> hh_state::Val is
+    if sl.t == "" is return hh_state::void_val() end
+    return hh_state::mk(g.b.build_load(hh_state::llty(g, sl.t), sl.ptr, "val"), sl.t)
+end
+
+;; wartosc bloku = wartosc ostatniej instrukcji-wyrazenia
+pub fn gen_block_value(g: hh_state::Gen, blk: ast::Node) -> hh_state::Val is
+    hh_state::push_scope(g)
+    let mut out: hh_state::Val = hh_state::void_val()
+    let mut i: int = 0
+    while i < blk.kids.len() && !g.done is
+        let s: ast::Node = blk.kids[i]
+        if i == blk.kids.len() - 1 && s.tag == "ExprStmt" is
+            out = gen_expr(g, s.kids[0])
+        else
+            gen_stmt(g, s)
+        end
+        i += 1
+    end
+    hh_state::pop_scope(g)
+    return out
+end
+
+pub fn gen_block(g: hh_state::Gen, blk: ast::Node) is
+    hh_state::push_scope(g)
+    for s in blk.kids is
+        if !g.done is gen_stmt(g, s) end
+    end
+    hh_state::pop_scope(g)
+end
+
+fn gen_if(g: hh_state::Gen, e: ast::Node, want: bool) -> hh_state::Val is
+    let mut conds: [ast::Node] = [e.kids[0]]
+    let mut blocks: [ast::Node] = [e.kids[1]]
+    for el in e.kids[2].kids is
+        conds.push(el.kids[0])
+        blocks.push(el.kids[1])
+    end
+    let end_bb: basic_block::BasicBlock = hh_state::new_bb(g, "if.end")
+    let sl: hh_state::Slot = hh_state::new_slot()
+    let mut i: int = 0
+    while i < conds.len() is
+        let then_bb: basic_block::BasicBlock = hh_state::new_bb(g, "if.then")
+        let next_bb: basic_block::BasicBlock = hh_state::new_bb(g, "if.else")
+        let c: values::Value = as_bool(g, gen_expr(g, conds[i]), conds[i])
+        hh_state::cond_br(g, c, then_bb, next_bb)
+        hh_state::start_bb(g, then_bb)
+        let v: hh_state::Val = gen_block_value(g, blocks[i])
+        branch_store(g, sl, v, want, e)
+        hh_state::br_to(g, end_bb)
+        hh_state::start_bb(g, next_bb)
+        i += 1
+    end
+    if e.kids[3].tag != "None" is
+        let v2: hh_state::Val = gen_block_value(g, e.kids[3])
+        branch_store(g, sl, v2, want, e)
+    end
+    hh_state::br_to(g, end_bb)
+    hh_state::start_bb(g, end_bb)
+    if !want is return hh_state::void_val() end
+    return slot_result(g, sl)
+end
+
+fn gen_while(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let cond_bb: basic_block::BasicBlock = hh_state::new_bb(g, "while.cond")
+    let body_bb: basic_block::BasicBlock = hh_state::new_bb(g, "while.body")
+    let end_bb: basic_block::BasicBlock = hh_state::new_bb(g, "while.end")
+    hh_state::br_to(g, cond_bb)
+    hh_state::start_bb(g, cond_bb)
+    let c: values::Value = as_bool(g, gen_expr(g, e.kids[0]), e.kids[0])
+    hh_state::cond_br(g, c, body_bb, end_bb)
+    hh_state::start_bb(g, body_bb)
+    hh_state::push_loop(g, end_bb, cond_bb)
+    gen_block(g, e.kids[1])
+    hh_state::pop_loop(g)
+    hh_state::br_to(g, cond_bb)
+    hh_state::start_bb(g, end_bb)
+    return hh_state::void_val()
+end
+
+;; for i in a..b / a..=b
+fn gen_for(g: hh_state::Gen, e: ast::Node) -> hh_state::Val is
+    let pat: ast::Node = e.kids[0]
+    let it: ast::Node = e.kids[1]
+    if it.tag != "Range" is return unsupported(g, e, "`for` po czymkolwiek innym niz zakres a..b") end
+    if pat.tag != "PIdent" && pat.tag != "PWild" is return unsupported(g, e, "wzorzec w `for` (tylko nazwa lub _)") end
+    let lo: values::Value = coerce(g, gen_expr(g, it.kids[0]), "int", it.kids[0])
+    let hi: values::Value = coerce(g, gen_expr(g, it.kids[1]), "int", it.kids[1])
+    let slot: values::Value = hh_state::entry_alloca(g, g.t_i64, "i")
+    g.b.build_store(lo, slot)
+    let cond_bb: basic_block::BasicBlock = hh_state::new_bb(g, "for.cond")
+    let body_bb: basic_block::BasicBlock = hh_state::new_bb(g, "for.body")
+    let inc_bb: basic_block::BasicBlock = hh_state::new_bb(g, "for.inc")
+    let end_bb: basic_block::BasicBlock = hh_state::new_bb(g, "for.end")
+    hh_state::br_to(g, cond_bb)
+    hh_state::start_bb(g, cond_bb)
+    let cur: values::Value = g.b.build_load(g.t_i64, slot, "i.v")
+    let mut pred: i32 = INT_SLT
+    if it.text == "true" is pred = INT_SLE end
+    hh_state::cond_br(g, g.b.build_icmp(pred, cur, hi, "for.test"), body_bb, end_bb)
+    hh_state::start_bb(g, body_bb)
+    hh_state::push_scope(g)
+    if pat.tag == "PIdent" is hh_state::declare_sym(g, pat.text, slot, "int") end
+    hh_state::push_loop(g, end_bb, inc_bb)
+    gen_block(g, e.kids[2])
+    hh_state::pop_loop(g)
+    hh_state::pop_scope(g)
+    hh_state::br_to(g, inc_bb)
+    hh_state::start_bb(g, inc_bb)
+    let cur2: values::Value = g.b.build_load(g.t_i64, slot, "i.n")
+    g.b.build_store(g.b.build_add(cur2, g.ctx.const_int(g.t_i64, 1, false), "i.inc"), slot)
+    hh_state::br_to(g, cond_bb)
+    hh_state::start_bb(g, end_bb)
+    return hh_state::void_val()
+end
+
+;; warunek wzorca (i1); wzorce-nazwy i `_` pasuja zawsze
+fn pat_cond(g: hh_state::Gen, pat: ast::Node, subj: hh_state::Val) -> values::Value is
+    if pat.tag == "PWild" || pat.tag == "PIdent" is return g.ctx.const_bool(true) end
+    if pat.tag == "POr" is
+        let mut acc: values::Value = g.ctx.const_bool(false)
+        for p in pat.kids is
+            acc = g.b.build_or(acc, pat_cond(g, p, subj), "por")
+        end
+        return acc
+    end
+    if pat.tag == "PLit" is
+        let lit: ast::Node = pat.kids[0]
+        if lit.tag == "Int" && subj.t == "int" is
+            return g.b.build_icmp(INT_EQ, subj.v, g.ctx.const_int(g.t_i64, hh_state::parse_int(lit.text), true), "pint")
+        end
+        if lit.tag == "Bool" && subj.t == "bool" is
+            return g.b.build_icmp(INT_EQ, subj.v, g.ctx.const_bool(lit.text == "true"), "pbool")
+        end
+        if lit.tag == "Str" && subj.t == "string" is
+            return hh_rt::streq(g, subj.v, hh_state::c_str(g, lit.text))
+        end
+        hh_state::err_at(g, pat, "literal we wzorcu nie pasuje do typu '" + subj.t + "'")
+        return g.ctx.const_bool(false)
+    end
+    hh_state::err_at(g, pat, "hhc (v0.1): nieobslugiwany wzorzec `" + pat.tag + "` (tylko literaly, nazwy, _ i |)")
+    return g.ctx.const_bool(false)
+end
+
+fn gen_match(g: hh_state::Gen, e: ast::Node, want: bool) -> hh_state::Val is
+    let subj: hh_state::Val = gen_expr(g, e.kids[0])
+    let end_bb: basic_block::BasicBlock = hh_state::new_bb(g, "match.end")
+    let sl: hh_state::Slot = hh_state::new_slot()
+    for arm in e.kids[1].kids is
+        let pat: ast::Node = arm.kids[0]
+        let body_bb: basic_block::BasicBlock = hh_state::new_bb(g, "match.arm")
+        let next_bb: basic_block::BasicBlock = hh_state::new_bb(g, "match.next")
+        hh_state::cond_br(g, pat_cond(g, pat, subj), body_bb, next_bb)
+        hh_state::start_bb(g, body_bb)
+        hh_state::push_scope(g)
+        if pat.tag == "PIdent" is
+            let bslot: values::Value = hh_state::entry_alloca(g, hh_state::llty(g, subj.t), pat.text)
+            g.b.build_store(subj.v, bslot)
+            hh_state::declare_sym(g, pat.text, bslot, subj.t)
+        end
+        if arm.kids[1].tag != "None" is
+            let ok_bb: basic_block::BasicBlock = hh_state::new_bb(g, "match.guard")
+            let gc: values::Value = as_bool(g, gen_expr(g, arm.kids[1]), arm.kids[1])
+            hh_state::cond_br(g, gc, ok_bb, next_bb)
+            hh_state::start_bb(g, ok_bb)
+        end
+        let v: hh_state::Val = gen_block_value(g, arm.kids[2])
+        branch_store(g, sl, v, want, arm)
+        hh_state::pop_scope(g)
+        hh_state::br_to(g, end_bb)
+        hh_state::start_bb(g, next_bb)
+    end
+    hh_state::br_to(g, end_bb)
+    hh_state::start_bb(g, end_bb)
+    if !want is return hh_state::void_val() end
+    return slot_result(g, sl)
+end
+
+;; ══ instrukcje ═══════════════════════════════════════════════════════════════
+
+fn gen_return(g: hh_state::Gen, v: ast::Node, n: ast::Node) is
+    if g.cur_ret == "void" is
+        if v.tag != "None" is gen_expr(g, v) end
+        g.b.build_ret_void()
+    else
+        if v.tag == "None" is
+            hh_state::err_at(g, n, "`return` bez wartosci w funkcji zwracajacej '" + g.cur_ret + "'")
+            g.b.build_ret(hh_state::zero_of(g, g.cur_ret))
+        else
+            let val: hh_state::Val = gen_expr(g, v)
+            g.b.build_ret(coerce(g, val, g.cur_ret, v))
+        end
+    end
+    g.done = true
+end
+
+fn gen_let(g: hh_state::Gen, s: ast::Node) is
+    let tyn: ast::Node = s.kids[1]
+    let valn: ast::Node = s.kids[2]
+    let mut t: string = ""
+    let mut val: hh_state::Val = hh_state::void_val()
+    let mut has_val: bool = false
+    if valn.tag != "None" is
+        val = gen_expr(g, valn)
+        has_val = true
+        t = val.t
+    end
+    if tyn.tag != "None" is
+        t = hh_state::type_of_node(g, tyn)
+        if !hh_state::type_ok(g, t) is
+            hh_state::err_at(g, s, "hhc (v0.1): nieobslugiwany typ zmiennej `" + s.text + "` (" + t + ")")
+            return
+        end
+    end
+    if t == "" || t == "void" is
+        hh_state::err_at(g, s, "nie mozna ustalic typu zmiennej `" + s.text + "` - dodaj adnotacje typu lub wartosc")
+        return
+    end
+    let slot: values::Value = hh_state::entry_alloca(g, hh_state::llty(g, t), s.text)
+    if has_val is
+        g.b.build_store(coerce(g, val, t, s), slot)
+    else
+        g.b.build_store(hh_state::zero_of(g, t), slot)
+    end
+    hh_state::declare_sym(g, s.text, slot, t)
+end
+
+pub fn gen_stmt(g: hh_state::Gen, s: ast::Node) is
+    let t: string = s.tag
+    if t == "Let" is
+        gen_let(g, s)
+    elsif t == "Return" is
+        gen_return(g, s.kids[0], s)
+    elsif t == "ExprStmt" is
+        let e: ast::Node = s.kids[0]
+        if e.tag == "If" is
+            gen_if(g, e, false)
+        elsif e.tag == "Match" is
+            gen_match(g, e, false)
+        else
+            gen_expr(g, e)
+        end
+    elsif t == "Break" is
+        if g.lp_brk.len() == 0 is
+            hh_state::err_at(g, s, "`break` poza petla")
+        else
+            hh_state::br_to(g, g.lp_brk[g.lp_brk.len() - 1])
+        end
+    elsif t == "Continue" is
+        if g.lp_cont.len() == 0 is
+            hh_state::err_at(g, s, "`continue` poza petla")
+        else
+            hh_state::br_to(g, g.lp_cont[g.lp_cont.len() - 1])
+        end
+    elsif t == "Import" is
+        hh_state::err_at(g, s, "hhc (v0.1): `use` wewnatrz funkcji nie jest obslugiwane")
+    else
+        hh_state::err_at(g, s, "hhc (v0.1): nieobslugiwana instrukcja `" + t + "` (zagniezdzone elementy, defer itp.)")
+    end
+end
+
+;; ══ elementy najwyzszego poziomu ═════════════════════════════════════════════
+
+fn check_ty(g: hh_state::Gen, t: string, n: ast::Node, what: string) -> bool is
+    if t.len() > 0 && byte_at(t, 0) == 63 is
+        hh_state::err_at(g, n, "hhc (v0.1): nieobslugiwany typ " + what + " (" + t[1..t.len()] + "): tablice, krotki, opcjonalne i referencje nie sa jeszcze dostepne")
+        return false
+    end
+    if !hh_state::type_ok(g, t) is
+        hh_state::err_at(g, n, "nieznany typ `" + t + "` w " + what)
+        return false
+    end
+    return true
+end
+
+fn reg_struct(g: hh_state::Gen, it: ast::Node) is
+    if it.kids[0].kids.len() > 0 is
+        hh_state::err_at(g, it, "hhc (v0.1): struktury generyczne nie sa obslugiwane")
+        return
+    end
+    ;; nazwa najpierw, zeby pola mogly odwolywac sie do struktur zdefiniowanych pozniej / do siebie
+    g.st_names.push(it.text)
+    g.st_types.push(g.t_ptr)
+    g.st_fnames.push("")
+    g.st_ftys.push("")
+end
+
+fn fill_struct(g: hh_state::Gen, it: ast::Node) is
+    let idx: int = hh_state::idx_of(g.st_names, it.text)
+    if idx < 0 is return end
+    let mut names: [string] = []
+    let mut tys: [string] = []
+    let mut lls: [types::Type] = []
+    for f in it.kids[1].kids is
+        let t: string = hh_state::type_of_node(g, f.kids[1])
+        if check_ty(g, t, f, "pola `" + f.text + "`") is
+            names.push(f.text)
+            tys.push(t)
+            lls.push(hh_state::llty(g, t))
+        end
+    end
+    g.st_types[idx] = g.ctx.struct_type(lls, false)
+    g.st_fnames[idx] = hh_state::join_commas(names)
+    g.st_ftys[idx] = hh_state::join_commas(tys)
+end
+
+;; deklaracja funkcji / metody (owner == "" dla funkcji wolnych)
+fn declare_fn(g: hh_state::Gen, f: ast::Node, owner: string) is
+    if f.kids[1].kids.len() > 0 is
+        hh_state::err_at(g, f, "hhc (v0.1): funkcje generyczne nie sa obslugiwane (`" + f.text + "`)")
+        return
+    end
+    let flags: [string] = hh_state::split_commas(f.kids[5].text)
+    if hh_state::idx_of(flags, "async") >= 0 || hh_state::idx_of(flags, "unsafe") >= 0 is
+        hh_state::err_at(g, f, "hhc (v0.1): async / unsafe fn nie sa obslugiwane (`" + f.text + "`)")
+        return
+    end
+    g.cur_self = owner
+    let mut ptys: [string] = []
+    let mut lls: [types::Type] = []
+    for p in f.kids[2].kids is
+        let mut t: string = ""
+        if p.text == "self" is
+            t = owner
+            if owner == "" is
+                hh_state::err_at(g, p, "`self` poza `impl`")
+                return
+            end
+        else
+            t = hh_state::type_of_node(g, p.kids[1])
+        end
+        if !check_ty(g, t, p, "parametru `" + p.text + "`") is return end
+        if t == "void" is
+            hh_state::err_at(g, p, "parametr `" + p.text + "` nie moze miec typu void")
+            return
+        end
+        ptys.push(t)
+        lls.push(hh_state::llty(g, t))
+    end
+    let ret: string = hh_state::type_of_node(g, f.kids[3])
+    if !check_ty(g, ret, f, "zwracany przez `" + f.text + "`") is return end
+    let mut key: string = f.text
+    let mut sym: string = "hs_" + f.text
+    if owner != "" is
+        key = owner + "." + f.text
+        sym = "hs_" + owner + "__" + f.text
+    end
+    if hh_state::idx_of(g.fn_names, key) >= 0 is
+        hh_state::err_at(g, f, "funkcja `" + key + "` zdefiniowana wiecej niz raz")
+        return
+    end
+    let fv: function::FunctionValue = g.m.add_function(sym, hh_state::llty(g, ret).fn_type(lls, false))
+    fv.set_linkage(LINKAGE_INTERNAL)
+    g.fn_names.push(key)
+    g.fn_vals.push(fv)
+    g.fn_rets.push(ret)
+    g.fn_ptys.push(hh_state::join_commas(ptys))
+end
+
+fn gen_fn(g: hh_state::Gen, f: ast::Node, owner: string) is
+    let mut key: string = f.text
+    if owner != "" is key = owner + "." + f.text end
+    let idx: int = hh_state::idx_of(g.fn_names, key)
+    if idx < 0 is return end
+    let fv: function::FunctionValue = g.fn_vals[idx]
+    g.cur_fn = fv
+    g.cur_ret = g.fn_rets[idx]
+    g.cur_self = owner
+    hh_state::reset_fn_state(g)
+    let entry: basic_block::BasicBlock = fv.append_basic_block(g.ctx, "entry")
+    let body: basic_block::BasicBlock = fv.append_basic_block(g.ctx, "body")
+    g.ab.position_at_end(entry)
+    hh_state::start_bb(g, body)
+    hh_state::push_scope(g)
+    let ptys: [string] = hh_state::split_commas(g.fn_ptys[idx])
+    let mut i: int = 0
+    for p in f.kids[2].kids is
+        let slot: values::Value = hh_state::entry_alloca(g, hh_state::llty(g, ptys[i]), p.text)
+        g.b.build_store(fv.get_param(i), slot)
+        hh_state::declare_sym(g, p.text, slot, ptys[i])
+        i += 1
+    end
+    for s in f.kids[4].kids is
+        if !g.done is gen_stmt(g, s) end
+    end
+    if !g.done is
+        if g.cur_ret == "void" is
+            g.b.build_ret_void()
+        else
+            g.b.build_ret(hh_state::zero_of(g, g.cur_ret))
+        end
+        g.done = true
+    end
+    hh_state::pop_scope(g)
+    g.ab.build_br(body)
+end
+
+;; Glowna procedura: `module` to wezel Module z parsera (kids: Edition FileMem Imports Items DocComments).
+;; Zwraca true, gdy nie bylo bledow.
+pub fn lower_program(g: hh_state::Gen, module_node: ast::Node) -> bool is
+    let items: [ast::Node] = module_node.kids[3].kids
+    for imp in module_node.kids[2].kids is
+        hh_ui::warn("`use` zignorowane (hhc v0.1 nie linkuje bibliotek): " + imp.text)
+    end
+    ;; 1. struktury (najpierw nazwy, potem pola)
+    for it in items is
+        if it.tag == "Struct" is reg_struct(g, it) end
+    end
+    for it in items is
+        if it.tag == "Struct" is fill_struct(g, it) end
+    end
+    ;; 2. stale
+    for it in items is
+        if it.tag == "ConstDef" is
+            let t: string = hh_state::type_of_node(g, it.kids[1])
+            if check_ty(g, t, it, "stalej `" + it.text + "`") is
+                g.cn_names.push(it.text)
+                g.cn_nodes.push(it.kids[2])
+                g.cn_tys.push(t)
+            end
+        end
+    end
+    ;; 3. deklaracje funkcji i metod
+    for it in items is
+        if it.tag == "Struct" || it.tag == "ConstDef" is continue end
+        if it.tag == "Fn" is
+            declare_fn(g, it, "")
+        elsif it.tag == "Impl" is
+            if it.kids[0].tag != "None" is
+                hh_state::err_at(g, it, "hhc (v0.1): `impl ... : Trait` nie jest obslugiwane")
+            elsif !hh_state::is_struct(g, it.text) is
+                hh_state::err_at(g, it, "`impl` dla nieznanej struktury `" + it.text + "`")
+            else
+                for m in it.kids[1].kids is declare_fn(g, m, it.text) end
+            end
+        elsif it.tag == "Enum" || it.tag == "Trait" || it.tag == "TypeAlias" || it.tag == "Extern" || it.tag == "ModDecl" is
+            hh_state::err_at(g, it, "hhc (v0.1): nieobslugiwany element `" + it.tag + "` " + it.text)
+        else
+            hh_state::err_at(g, it, "hhc (v0.1): nieobslugiwany element `" + it.tag + "`")
+        end
+    end
+    ;; 4. ciala
+    for it in items is
+        if it.tag == "Fn" is
+            gen_fn(g, it, "")
+        elsif it.tag == "Impl" && hh_state::is_struct(g, it.text) && it.kids[0].tag == "None" is
+            for m in it.kids[1].kids is gen_fn(g, m, it.text) end
+        end
+    end
+    ;; 5. punkt wejscia
+    let mi: int = hh_state::idx_of(g.fn_names, "main")
+    if mi < 0 is
+        if g.errs == 0 is
+            hh_ui::error(g.file + ": brak funkcji `main`")
+            g.errs = g.errs + 1
+        end
+    else
+        let mr: string = g.fn_rets[mi]
+        if hh_state::split_commas(g.fn_ptys[mi]).len() != 0 || (mr != "void" && mr != "int") is
+            hh_ui::error(g.file + ": `main` musi byc `fn main()` albo `fn main() -> int`")
+            g.errs = g.errs + 1
+        else
+            hh_rt::emit_main(g, g.fn_vals[mi], mr)
+        end
+    end
+    return g.errs == 0
+end
